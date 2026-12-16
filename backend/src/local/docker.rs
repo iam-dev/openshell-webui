@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::command;
 
 const MANAGED_FILTER: &str = "label=openshell.ai/managed-by=openshell";
+const LIST_FAILED: &str = "could not list the local Docker containers. Run `docker ps` where the WebUI runs, with the same DOCKER_HOST, to see why";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Container {
@@ -59,8 +60,10 @@ struct StatsLine {
 }
 
 /// The local Docker CLI, pointed at the same engine as the local gateway.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Docker {
+    /// The CLI to run: `docker` from `PATH`, or a test script.
+    bin: String,
     /// `DOCKER_HOST` for the CLI when the WebUI's own environment has none.
     host: Option<String>,
 }
@@ -77,19 +80,28 @@ impl Docker {
             Ok(h) if !h.is_empty() => None,
             _ => std::fs::read_to_string(config_dir.join("gateway.env")).ok().and_then(|env| docker_host(&env)),
         };
-        Some(Self { host })
+        Some(Self::with_bin("docker", host))
+    }
+
+    /// Runs `bin` as the docker CLI, with `host` as its `DOCKER_HOST`.
+    pub fn with_bin(bin: impl Into<String>, host: Option<String>) -> Self {
+        Self { bin: bin.into(), host }
     }
 
     async fn run(&self, args: &[&str]) -> Result<String, String> {
         match &self.host {
-            Some(host) => command::output_with_env("docker", args, &[("DOCKER_HOST", host)]).await,
-            None => command::output("docker", args).await,
+            Some(host) => command::output_with_env(&self.bin, args, &[("DOCKER_HOST", host)]).await,
+            None => command::output(&self.bin, args).await,
         }
     }
 
-    /// Lists managed containers and adds stats for the running ones.
-    pub async fn containers(&self) -> Result<Vec<Container>, String> {
-        let ps = self.run(&["ps", "-a", "--filter", MANAGED_FILTER, "--format", "{{json .}}"]).await?;
+    /// Lists managed containers and adds stats for the running ones. The error
+    /// is a fixed text: docker's stderr can hold `DOCKER_HOST` with credentials.
+    pub async fn containers(&self) -> Result<Vec<Container>, &'static str> {
+        let ps = self
+            .run(&["ps", "-a", "--filter", MANAGED_FILTER, "--format", "{{json .}}"])
+            .await
+            .map_err(|_| LIST_FAILED)?;
         let mut list = parse_ps(&ps);
         let running: Vec<&str> = list.iter().filter(|c| c.state == "running").map(|c| c.id.as_str()).collect();
         if !running.is_empty() {
@@ -186,5 +198,43 @@ garbage"#;
         let json = serde_json::to_value(&list[0]).unwrap();
         assert_eq!(json["memPerc"], "1%");
         assert!(serde_json::to_value(&list[1]).unwrap().get("cpu").is_none());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod list_tests {
+    use super::*;
+
+    /// A docker CLI made of `body`. A child `sh` writes it, so no write handle
+    /// can be inherited by another test's fork ("Text file busy").
+    fn docker(dir: &tempfile::TempDir, body: &str, host: &str) -> Docker {
+        let bin = dir.path().join("docker");
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh", &format!("#!/bin/sh\n{body}\n")])
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        Docker::with_bin(bin.to_str().unwrap(), Some(host.into()))
+    }
+
+    #[tokio::test]
+    async fn a_failed_list_never_repeats_docker_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        // The real CLI names its DOCKER_HOST too.
+        let body = r#"echo "cannot connect to $DOCKER_HOST" >&2; exit 1"#;
+        let err = docker(&dir, body, "tcp://u:SENTINEL@docker.test:2376").containers().await.unwrap_err();
+        assert!(!err.contains("SENTINEL") && !err.contains("docker.test"), "{err}");
+        assert!(err.contains("docker ps"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn containers_are_listed_when_stats_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = r#"[ "$1" = ps ] || exit 1
+echo '{"ID":"abc","Names":"sb","Image":"i","State":"running","Status":"Up","Labels":""}'"#;
+        let list = docker(&dir, body, "unix:///run/docker.sock").containers().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].cpu.is_empty());
     }
 }

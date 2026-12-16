@@ -201,7 +201,7 @@ These come from the machine, not from a gateway (`backend/src/local/`):
 
 | Route | Source | Notes |
 |---|---|---|
-| `GET /api/local/containers` | `docker ps` and `docker stats` for containers labeled `openshell.ai/managed-by=openshell` (`local/docker.rs`) | 503 when the `docker` CLI is missing. Without `DOCKER_HOST`, uses the one in the registry's `gateway.env`. |
+| `GET /api/local/containers` | `docker ps` and `docker stats` for containers labeled `openshell.ai/managed-by=openshell` (`local/docker.rs`) | 503 when the `docker` CLI is missing. 502 with a fixed text when it fails: its stderr can hold `DOCKER_HOST` with credentials and is never returned. Without `DOCKER_HOST`, uses the one in the registry's `gateway.env`. |
 | `GET /api/local/gateway-log` | Homebrew log files `openshell-gateway.{out,err}.log`, else `journalctl` for the `openshell-gateway` user unit (`local/gateway_log.rs`) | `--gateway-log-dir` overrides the location. |
 
 ## Audit log
