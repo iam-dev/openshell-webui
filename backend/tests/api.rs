@@ -17,10 +17,11 @@ use http_body_util::BodyExt;
 use openshell_webui::{
     about::Updates,
     audit::AuditLog,
+    diagnostics,
     error::{status_with_error_info, status_with_reason},
     gateway::{Gateways, Registry, registry_write::RegistryWriter},
     http::router,
-    local::gateway_log::LogSource,
+    local::{docker::Docker, gateway_log::LogSource},
     oauth,
     proto::{POOL, SERVICES},
     proto::{
@@ -342,6 +343,15 @@ async fn harness_with(read_only: bool, updates: Updates) -> Harness {
 }
 
 async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: Option<&str>) -> Harness {
+    harness_with_docker(read_only, updates, oauth_redirect, None).await
+}
+
+async fn harness_with_docker(
+    read_only: bool,
+    updates: Updates,
+    oauth_redirect: Option<&str>,
+    docker: Option<Docker>,
+) -> Harness {
     let fake = FakeGateway::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -368,7 +378,7 @@ async fn harness_with_oauth(read_only: bool, updates: Updates, oauth_redirect: O
     let state = AppState::new(Inner {
         gateways: Gateways::new(Registry::new(dir.path()), Duration::from_secs(5)),
         audit: audit.clone(),
-        docker: None,
+        docker,
         gateway_logs: LogSource::Files(dir.path().join("logs")),
         read_only,
         csrf_token: CSRF.into(),
@@ -1075,4 +1085,183 @@ async fn refresh_material_from_a_secret_reaches_the_gateway() {
     assert_eq!(req.material, [("client_id".to_owned(), "abc".to_owned())].into());
     assert_eq!(req.material_secrets, [("client_secret".to_owned(), "oauth-client".to_owned())].into());
     assert_eq!(req.secret_material_keys, ["client_id", "client_secret"]);
+}
+
+/// Registers another gateway in the harness's CLI config directory.
+fn add_gateway(h: &Harness, name: &str, meta: Value) {
+    let dir = h.dir.path().join("gateways").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("metadata.json"), meta.to_string()).unwrap();
+}
+
+/// The fake gateway's endpoint, for more registry entries that point at it.
+fn fake_endpoint(h: &Harness) -> String {
+    let meta: Value =
+        serde_json::from_slice(&std::fs::read(h.dir.path().join("gateways/fake/metadata.json")).unwrap()).unwrap();
+    meta["gateway_endpoint"].as_str().unwrap().to_owned()
+}
+
+fn row<'a>(r: &'a Value, name: &str) -> &'a Value {
+    r["gateways"].as_array().unwrap().iter().find(|g| g["name"] == name).unwrap()
+}
+
+#[tokio::test]
+async fn a_hanging_gateway_does_not_block_the_others() {
+    let h = harness(false).await;
+    // Accepts TCP and never answers; the accepted sockets stay open.
+    let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hang_addr = hang.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in hang.incoming() {
+            held.push(s);
+        }
+    });
+    add_gateway(&h, "hang", json!({ "gateway_endpoint": format!("http://{hang_addr}") }));
+    add_gateway(&h, "oidc-gw", json!({ "gateway_endpoint": fake_endpoint(&h), "auth_mode": "oidc" }));
+
+    let gws = Gateways::new(Registry::new(h.dir.path()), Duration::from_secs(5));
+    let t = std::time::Instant::now();
+    let r = diagnostics::collect(&gws, None, Duration::from_millis(500)).await.unwrap();
+    assert!(t.elapsed() < Duration::from_millis(1500), "took {:?}", t.elapsed());
+    let r = serde_json::to_value(&r).unwrap();
+
+    let fake = row(&r, "fake");
+    assert_eq!(fake["health"], "ok");
+    assert!(fake["latency_ms"].is_u64());
+    let hung = row(&r, "hang");
+    assert_eq!(hung["health"], "error");
+    assert_eq!(hung["error"], "timed out");
+    assert!(hung.get("latency_ms").is_none());
+    let oidc = row(&r, "oidc-gw");
+    assert_eq!(oidc["health"], "ok", "Health needs no bearer");
+    assert_eq!(oidc["oidc_token"], json!({"state": "missing"}));
+    assert_eq!(oidc["login_prompt_required"], false);
+    assert_eq!(r["docker"]["available"], false);
+}
+
+#[tokio::test]
+async fn diagnostics_without_docker() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/diagnostics")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["docker"], json!({"available": false, "error": "docker CLI not found on the WebUI's PATH"}));
+    let mut row = body["gateways"][0].clone();
+    assert!(row["latency_ms"].is_u64(), "{row}");
+    row["latency_ms"] = json!(0);
+    assert_eq!(
+        row,
+        json!({"name": "fake", "auth_mode": "plaintext", "health": "ok", "latency_ms": 0,
+               "oidc_token": null, "login_prompt_required": false})
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_never_returns_token_strings() {
+    let h = harness(false).await;
+    add_gateway(&h, "oidc-gw", json!({ "gateway_endpoint": fake_endpoint(&h), "auth_mode": "oidc" }));
+    let dir = h.dir.path().join("gateways/oidc-gw");
+    std::fs::write(
+        dir.join("oidc_token.json"),
+        json!({"access_token": SENTINEL, "refresh_token": "SENTINEL-refresh", "expires_at": 99_999_999_999u64,
+               "issuer": "https://idp.test", "client_id": "c"})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("oidc_login_prompt_required"), "").unwrap();
+
+    let res = h.app.clone().oneshot(get("/api/diagnostics")).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(!text.contains(SENTINEL) && !text.contains("SENTINEL-refresh"), "{text}");
+    let body: Value = serde_json::from_str(&text).unwrap();
+    let r = row(&body, "oidc-gw");
+    assert_eq!(r["oidc_token"], json!({"state": "valid", "expires_at": "5138-11-16T09:46:39Z"}));
+    assert_eq!(r["login_prompt_required"], true);
+
+    std::fs::write(dir.join("oidc_token.json"), "{}").unwrap();
+    let (_, body) = send(&h.app, get("/api/diagnostics")).await;
+    assert_eq!(row(&body, "oidc-gw")["oidc_token"], json!({"state": "no_access_token"}));
+    assert!(h.audit.tail(10).is_empty(), "diagnostics is a read and is not audited");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn diagnostics_never_returns_docker_host_secrets() {
+    const PARTS: [&str; 4] = ["SENTINEL-user", "SENTINEL-pass", "SENTINEL-query", "SENTINEL-fragment"];
+    // A docker CLI that fails and repeats its DOCKER_HOST, as the real one
+    // does. A child `sh` writes it, so no write handle can be inherited by
+    // another test's fork ("Text file busy").
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("docker");
+    let body = "#!/bin/sh\necho \"$DOCKER_HOST\"\necho \"cannot connect to $DOCKER_HOST\" >&2\nexit 1\n";
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#, "sh", body])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let hidden = "(set to a value the WebUI does not show)";
+    for (host, shown) in [
+        (
+            "tcp://SENTINEL-user:SENTINEL-pass@docker.test:2376/?t=SENTINEL-query#SENTINEL-fragment",
+            "tcp://docker.test:2376",
+        ),
+        ("ssh://SENTINEL-user:SENTINEL-pass@docker.test?t=SENTINEL-query#SENTINEL-fragment", "ssh://docker.test"),
+        ("unix:///run/docker.sock?t=SENTINEL-query#SENTINEL-fragment", "unix:///run/docker.sock"),
+        ("https://SENTINEL-user:SENTINEL-pass@docker.test?t=SENTINEL-query#SENTINEL-fragment", hidden),
+        ("SENTINEL-user SENTINEL-pass ?SENTINEL-query#SENTINEL-fragment", hidden),
+    ] {
+        let docker = Docker::with_bin(bin.to_str().unwrap(), Some(host.into()));
+        let h = harness_with_docker(false, Updates::new(None), None, Some(docker)).await;
+        let res = h.app.clone().oneshot(get("/api/diagnostics")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let text = String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        for part in PARTS {
+            assert!(!text.contains(part), "{part} in {text}");
+        }
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            body["docker"],
+            json!({"available": false, "docker_host": shown, "error": "docker info failed (exit status 1)"})
+        );
+    }
+}
+
+#[tokio::test]
+async fn health_is_not_callable_from_the_browser() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, post("/api/gw/fake/call/Health", json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body["error"].as_str().unwrap().contains("method not available in the WebUI"), "{body}");
+}
+
+#[tokio::test]
+async fn route_reports_cli_found_and_cli_command() {
+    let h = harness(false).await;
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = body["text"].as_str().unwrap();
+    assert!(text.starts_with("Host openshell-demo.team\n    User sandbox\n"), "{text}");
+    let pin = format!("UserKnownHostsFile \"{}/known_hosts/fake/openshell-demo.team\"", h.dir.path().display());
+    assert!(text.contains(&pin), "{text}");
+    assert!(text.contains(" ssh-proxy --gateway-name fake --name demo --workspace team --known-hosts "), "{text}");
+    assert_eq!(body["cli_command"], "openshell -g fake --workspace team sandbox ssh-config demo");
+    let found = openshell_webui::local::command::which("openshell").is_some();
+    assert_eq!(body["cli_found"], found);
+    if !found {
+        assert!(text.contains("    ProxyCommand openshell ssh-proxy "), "{text}");
+    }
+
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config?workspace=*")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "ssh-config needs the sandbox's workspace");
+    let (status, _) = send(&h.app, get("/api/gw/fake/sandboxes/bad%20name/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send(&h.app, get("/api/gw/nope/sandboxes/demo/ssh-config?workspace=team")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = send(&h.app, get("/api/gw/fake/sandboxes/demo/ssh-config")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["text"].as_str().unwrap().contains("openshell-demo.default"));
 }
